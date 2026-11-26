@@ -1,0 +1,86 @@
+{
+  "score": {
+    "prompts": {
+      "all": {
+        "rows": 3068,
+        "original_prompt_median": 380.0,
+        "original_prompt_p95": 412.0,
+        "original_prompt_max": 550,
+        "shortened_comments": 10,
+        "truncation_rate": 0.003259452411994785
+      },
+      "train": {
+        "rows": 1963,
+        "original_prompt_median": 380.0,
+        "original_prompt_p95": 412.0,
+        "original_prompt_max": 550,
+        "shortened_comments": 6,
+        "truncation_rate": 0.003056546102903719
+      },
+      "validation": {
+        "rows": 491,
+        "original_prompt_median": 380.0,
+        "original_prompt_p95": 411.0,
+        "original_prompt_max": 428,
+        "shortened_comments": 0,
+        "truncation_rate": 0.0
+      },
+      "test": {
+        "rows": 614,
+        "original_prompt_median": 381.0,
+        "original_prompt_p95": 414.0,
+        "original_prompt_max": 462,
+        "shortened_comments": 4,
+        "truncation_rate": 0.006514657980456026
+      }
+    },
+    "supervised_length": {
+      "rows": 1963,
+      "median": 444.0,
+      "p95": 476.0,
+      "max": 496
+    }
+  },
+  "label": {
+    "prompts": {
+      "all": {
+        "rows": 3068,
+        "original_prompt_median": 338.0,
+        "original_prompt_p95": 370.0,
+        "original_prompt_max": 508,
+        "shortened_comments": 1,
+        "truncation_rate": 0.0003259452411994785
+      },
+      "train": {
+        "rows": 1963,
+        "original_prompt_median": 338.0,
+        "original_prompt_p95": 370.0,
+        "original_prompt_max": 508,
+        "shortened_comments": 1,
+        "truncation_rate": 0.0005094243504839531
+      },
+      "validation": {
+        "rows": 491,
+        "original_prompt_median": 338.0,
+        "original_prompt_p95": 369.0,
+        "original_prompt_max": 386,
+        "shortened_comments": 0,
+        "truncation_rate": 0.0
+      },
+      "test": {
+        "rows": 614,
+        "original_prompt_median": 339.0,
+        "original_prompt_p95": 372.0,
+        "original_prompt_max": 420,
+        "shortened_comments": 0,
+        "truncation_rate": 0.0
+      }
+    },
+    "supervised_length": {
+      "rows": 1771,
+      "median": 342.0,
+      "p95": 374.0,
+      "max": 416
+    }
+  }
+}

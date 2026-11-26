@@ -1,0 +1,22 @@
+{
+  "model": "EuroBERT/EuroBERT-210m",
+  "revision": "39b51e15dd1f1a06f58b5cbf6a8a188cec60bd0e",
+  "max_length": 256,
+  "microbatch": 1,
+  "effective_batch": 32,
+  "eval_batch": 8,
+  "encoder_lrs": [0.00001, 0.00002, 0.00003],
+  "head_lr": 0.0001,
+  "mlp": {"hidden": 128, "dropout": 0.1},
+  "weight_decay": 0.01,
+  "search_followups": {
+    "weight-decay": {"weight_decay": 0.1},
+    "mlp-dropout": {"mlp": {"dropout": 0.2}}
+  },
+  "warmup_fraction": 0.1,
+  "gradient_clip": 1.0,
+  "epochs": 10,
+  "patience": 2,
+  "selection_seed": 42,
+  "seeds": [42, 43, 44]
+}

@@ -1,0 +1,156 @@
+{
+  "dataset_sha256": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06",
+  "manifest_sha256": "704f02fbc9f9c03c1a0a84d120bd26d08f697670bd5d48a040486635e24e1ba1",
+  "rows": 3068,
+  "distinct_comment_ids": 3062,
+  "split_seed": 42,
+  "groups": 1767,
+  "largest_groups": [
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:278",
+      "rows": 15,
+      "posts": 1,
+      "unique_ids": 15,
+      "normalized_texts": 15
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:653",
+      "rows": 15,
+      "posts": 1,
+      "unique_ids": 15,
+      "normalized_texts": 15
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:230",
+      "rows": 13,
+      "posts": 1,
+      "unique_ids": 13,
+      "normalized_texts": 13
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:389",
+      "rows": 12,
+      "posts": 1,
+      "unique_ids": 12,
+      "normalized_texts": 12
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:122",
+      "rows": 10,
+      "posts": 1,
+      "unique_ids": 10,
+      "normalized_texts": 10
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:251",
+      "rows": 10,
+      "posts": 1,
+      "unique_ids": 10,
+      "normalized_texts": 10
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:273",
+      "rows": 10,
+      "posts": 1,
+      "unique_ids": 10,
+      "normalized_texts": 10
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:937",
+      "rows": 10,
+      "posts": 1,
+      "unique_ids": 10,
+      "normalized_texts": 10
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:1606",
+      "rows": 10,
+      "posts": 1,
+      "unique_ids": 10,
+      "normalized_texts": 10
+    },
+    {
+      "group_uid": "8882d3416908fa46cadb011d1fc6e14ada9adc5c4cd142a1342dc2c4c9936d06:351",
+      "rows": 9,
+      "posts": 1,
+      "unique_ids": 9,
+      "normalized_texts": 9
+    }
+  ],
+  "duplicates": {
+    "comment_id": {
+      "repeated_keys": 6,
+      "rows_in_repeats": 12,
+      "excess_rows": 6
+    },
+    "exact_text": {
+      "repeated_keys": 4,
+      "rows_in_repeats": 8,
+      "excess_rows": 4
+    },
+    "normalized_text": {
+      "repeated_keys": 4,
+      "rows_in_repeats": 8,
+      "excess_rows": 4
+    },
+    "exact_record": {
+      "repeated_keys": 2,
+      "rows_in_repeats": 4,
+      "excess_rows": 2
+    }
+  },
+  "repeated_ids_with_different_texts": 3,
+  "partitions": {
+    "train": {
+      "rows": 1963,
+      "tied": 192,
+      "groups": 1135,
+      "resolved": {
+        "care/attention": 476,
+        "equality/equity": 314,
+        "Proportionality": 149,
+        "Loyalty": 47,
+        "Authority": 69,
+        "Purity": 226,
+        "Freedom": 108,
+        "Honor": 287,
+        "Property": 45,
+        "none": 50
+      }
+    },
+    "validation": {
+      "rows": 491,
+      "tied": 45,
+      "groups": 285,
+      "resolved": {
+        "care/attention": 125,
+        "equality/equity": 71,
+        "Proportionality": 34,
+        "Loyalty": 13,
+        "Authority": 20,
+        "Purity": 57,
+        "Freedom": 26,
+        "Honor": 77,
+        "Property": 12,
+        "none": 11
+      }
+    },
+    "test": {
+      "rows": 614,
+      "tied": 75,
+      "groups": 347,
+      "resolved": {
+        "care/attention": 146,
+        "equality/equity": 97,
+        "Proportionality": 37,
+        "Loyalty": 8,
+        "Authority": 23,
+        "Purity": 80,
+        "Freedom": 19,
+        "Honor": 92,
+        "Property": 12,
+        "none": 25
+      }
+    }
+  }
+}

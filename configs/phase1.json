@@ -1,0 +1,11 @@
+{
+  "model": "intfloat/multilingual-e5-base",
+  "revision": "d128750597153bb5987e10b1c3493a34e5a4502a",
+  "max_length": 256,
+  "batch_size": 8,
+  "ridge_alphas": [0.1, 1, 10, 100],
+  "logistic_cs": [0.1, 1, 10],
+  "mlp": {"hidden": 128, "dropout": 0.1, "lr": 0.001, "batch_size": 32, "weight_decay": 0.0001, "epochs": 100, "patience": 10},
+  "debug_seed": 42,
+  "seeds": [42, 43, 44]
+}
