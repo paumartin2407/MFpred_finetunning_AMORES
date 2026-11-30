@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 from src.data import LABELS, PRIMARY, leakage_groups, read_data, read_manifest, resolve_splits, validate_row, write_json
-from src.extract_embeddings import CONFIG, Encoder, file_sha256, load_cache, provenance
+from src.extract_embeddings import CONFIG, Encoder, file_sha256, fingerprints, load_cache, provenance
 from src.metrics import evaluate_labels, score_argmax, score_metrics
 from src.train_heads import fit_head, predict_head
 
@@ -71,6 +71,42 @@ class PhaseOneTests(unittest.TestCase):
             np.savez(archive_path, embeddings=archive[::-1], record_uids=uids)
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 load_cache(path, rows, self.config)
+
+    def test_qwen_cache_is_specific_to_the_instruction(self):
+        raw = json.loads(Path("configs/qwen3-embedding-raw.json").read_text())
+        instructed = json.loads(Path("configs/qwen3-embedding-instructed.json").read_text())
+        self.assertEqual(provenance(raw)["prefix"], "")
+        self.assertEqual(provenance(instructed)["prefix"],
+                         f"Instruct: {instructed['instruction']}\nQuery:")
+        rows = self.rows[:2]
+        uids = [r["record_uid"] for r in rows]
+        archive = np.eye(2, 1024, dtype=np.float32)
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            archive_path = path / "embeddings.npz"
+            np.savez(archive_path, embeddings=archive, record_uids=uids)
+            write_json(path / "metadata.json", {
+                "preprocessing": provenance(raw), "dataset_sha256": uids[0].split(":")[0],
+                "archive_sha256": file_sha256(archive_path),
+            })
+            np.testing.assert_array_equal(load_cache(path, rows, raw)[0], archive)
+            with self.assertRaisesRegex(ValueError, "preprocessing"):
+                load_cache(path, rows, instructed)
+
+    def test_sharded_qwen_provenance_identifies_every_weight_file(self):
+        config = json.loads(Path("configs/qwen3-embedding-8b-instructed.json").read_text())
+        self.assertEqual(provenance(config)["embedding_dim"], 4096)
+        self.assertEqual(provenance(config)["weight_storage"], "bf16")
+        with TemporaryDirectory() as temporary:
+            model = Path(temporary)
+            files = ("config.json", "tokenizer.json", "tokenizer_config.json",
+                     "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+            for name in files:
+                (model / name).write_text(name)
+            index = model / "model.safetensors.index.json"
+            write_json(index, {"weight_map": {"a": files[-2], "b": files[-1], "c": files[-1]}})
+            expected = {name: file_sha256(model / name) for name in (*files, index.name)}
+            self.assertEqual(fingerprints(model, config), expected)
 
     def test_score_ranges_and_ties(self):
         scores = np.zeros((2, 10))

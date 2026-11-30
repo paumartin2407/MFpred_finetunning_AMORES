@@ -1,0 +1,26 @@
+{
+  "batch_size": 8,
+  "mlp": {
+    "hidden": 128,
+    "dropout": 0.1,
+    "lr": 0.001,
+    "batch_size": 32,
+    "weight_decay": 0.0001,
+    "epochs": 100,
+    "patience": 10
+  },
+  "debug_seed": 42,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "model": "Qwen/Qwen3-Embedding-8B",
+  "revision": "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af",
+  "embedding_family": "qwen3",
+  "head_family": "mlp",
+  "max_length": 384,
+  "instruction": "",
+  "embedding_dim": 4096,
+  "weight_storage": "bf16"
+}

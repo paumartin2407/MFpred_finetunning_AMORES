@@ -14,7 +14,7 @@ def main():
     parser.add_argument("predictor", type=Path)
     parser.add_argument("text")
     parser.add_argument("--model-dir", type=Path)
-    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda", "hybrid"), default="auto")
     parser.add_argument("--precision", choices=("saved", "fp32", "bf16", "fp16"), default="saved")
     args = parser.parse_args()
     settings = json.loads((args.predictor / "predictor.json").read_text())
@@ -22,7 +22,7 @@ def main():
     if provenance(config) != config or settings["labels"] != list(LABELS):
         raise ValueError("Incompatible predictor preprocessing or class order")
     model_dir = args.model_dir or model_snapshot(config)
-    if fingerprints(model_dir) != settings["snapshot_sha256"]:
+    if fingerprints(model_dir, config) != settings["snapshot_sha256"]:
         raise ValueError("Encoder or tokenizer files differ from the saved predictor")
     precision = settings["extraction_precision"] if args.precision == "saved" else args.precision
     encoder = Encoder(config, model_dir, args.device, precision)

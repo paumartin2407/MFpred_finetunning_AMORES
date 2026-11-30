@@ -1,0 +1,24 @@
+{
+  "batch_size": 8,
+  "mlp": {
+    "hidden": 128,
+    "dropout": 0.1,
+    "lr": 0.001,
+    "batch_size": 32,
+    "weight_decay": 0.0001,
+    "epochs": 100,
+    "patience": 10
+  },
+  "debug_seed": 42,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "model": "Qwen/Qwen3-Embedding-0.6B",
+  "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+  "embedding_family": "qwen3",
+  "head_family": "mlp",
+  "max_length": 384,
+  "instruction": "Represent the moral foundations expressed or invoked in this Spanish comment, regardless of whether they are endorsed or violated, including the possibility of no moral content. Consider care versus harm, equality and equity versus inequality and discrimination, proportionality versus disproportionate rewards or punishments, loyalty versus betrayal, respect for authority versus subversion, purity versus degradation, freedom versus coercion, honor versus dishonor, respect for property versus theft or damage, and no moral content."
+}

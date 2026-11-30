@@ -46,8 +46,9 @@ def predict_head(model, family, task, embeddings):
 
 def restore_head(directory, settings):
     if settings["family"] == "mlp":
-        model = mlp_head(768, settings["parameters"])
-        model.load_state_dict(torch.load(directory / "head.pt", weights_only=True, map_location="cpu"))
+        state = torch.load(directory / "head.pt", weights_only=True, map_location="cpu")
+        model = mlp_head(state["0.weight"].shape[1], settings["parameters"])
+        model.load_state_dict(state)
         return model.eval()
     return joblib.load(directory / "head.joblib")
 
@@ -143,16 +144,17 @@ def train(args):
     torch.set_num_threads(args.threads)
     with TemporaryDirectory(dir=args.runs.parent) as temporary, threadpool_limits(args.threads):
         staged = Path(temporary) / "ready"
+        mlp_only = config.get("head_family") == "mlp"
         for task, targets, candidates in (
-            ("score", scores, [{"alpha": alpha} for alpha in config["ridge_alphas"]]),
-            ("label", gold, [{"C": c} for c in config["logistic_cs"]]),
+            ("score", scores, [] if mlp_only else [{"alpha": alpha} for alpha in config["ridge_alphas"]]),
+            ("label", gold, [] if mlp_only else [{"C": c} for c in config["logistic_cs"]]),
         ):
             eligible = targets >= 0 if task == "label" else np.ones(len(rows), dtype=bool)
             tr, va = train_rows & eligible, val_rows & eligible
             train_targets = targets[tr].astype(np.float32) if task == "score" else targets[tr]
             data = embeddings[tr], train_targets, embeddings[va], targets[va]
             grid = [("linear", settings) for settings in candidates]
-            if args.include_mlp:
+            if mlp_only or args.include_mlp:
                 grid.append(("mlp", config["mlp"]))
             trials = [fit_head(task, family, settings, config["debug_seed"], *data)[1]
                       for family, settings in grid]

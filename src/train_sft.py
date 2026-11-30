@@ -72,7 +72,7 @@ def prepare(rows, splits, tokenizer, config):
     return result
 
 
-def load_model(model_dir, dtype, config, adapter=None):
+def load_model(model_dir, dtype, config, adapter=None, *, base_only=False):
     model = AutoModelForCausalLM.from_pretrained(
         model_dir, local_files_only=True, use_safetensors=True, dtype=dtype,
         attn_implementation="sdpa", device_map={"": torch.cuda.current_device()},
@@ -84,9 +84,11 @@ def load_model(model_dir, dtype, config, adapter=None):
     model.config.use_cache = False
     # Use the same base dtypes for adapter training and later evaluation.
     model = prepare_model_for_kbit_training(
-        model, use_gradient_checkpointing=adapter is None,
+        model, use_gradient_checkpointing=adapter is None and not base_only,
         gradient_checkpointing_kwargs={"use_reentrant": False},
     )
+    if base_only:
+        return model.eval()
     if adapter is not None:
         return PeftModel.from_pretrained(model, adapter).eval()
     model = get_peft_model(model, LoraConfig(
@@ -102,11 +104,18 @@ def load_model(model_dir, dtype, config, adapter=None):
 
 
 @torch.inference_mode()
-def generate(model, tokenizer, task, prompts, indices, config, dtype):
+def generate(model, tokenizer, task, prompts, indices, config, dtype, *, checkpoint=None):
     was_training = model.training
     model.eval()
     outputs = []
     generated_tokens = 0
+    prior_seconds = 0.0
+    if checkpoint is not None and checkpoint.is_file():
+        saved = json.loads(checkpoint.read_text())
+        outputs, generated_tokens, prior_seconds = (saved[k] for k in ("outputs", "tokens", "seconds"))
+        if len(outputs) > len(indices) or (len(outputs) != len(indices)
+                                           and len(outputs) % config["eval_batch"]):
+            raise ValueError(f"Generation checkpoint does not align with evaluation batches in {checkpoint}")
     device = model.device
     started = perf_counter()
     gen = GenerationConfig(
@@ -115,7 +124,7 @@ def generate(model, tokenizer, task, prompts, indices, config, dtype):
         use_cache=True,
     )
     try:
-        for start in range(0, len(indices), config["eval_batch"]):
+        for start in range(len(outputs), len(indices), config["eval_batch"]):
             group = indices[start:start + config["eval_batch"]]
             items = [prompts[i][1] for i in group]
             width = max(map(len, items))
@@ -138,9 +147,16 @@ def generate(model, tokenizer, task, prompts, indices, config, dtype):
                     generated_tokens += len(suffix)
                 outputs.append(tokenizer.decode(suffix, skip_special_tokens=False,
                                                 clean_up_tokenization_spaces=False))
+            if checkpoint is not None:
+                seconds = prior_seconds + perf_counter() - started
+                staged = checkpoint.with_suffix(".tmp")
+                write_json(staged, {"outputs": outputs, "tokens": generated_tokens, "seconds": seconds})
+                staged.replace(checkpoint)
+                if (start // config["eval_batch"] + 1) % 25 == 0 or len(outputs) == len(indices):
+                    print(f"GENERATE {task} {len(outputs)}/{len(indices)} seconds={seconds:.1f}", flush=True)
     finally:
         model.train(was_training)
-    return outputs, perf_counter() - started, generated_tokens
+    return outputs, prior_seconds + perf_counter() - started, generated_tokens
 
 
 def assess(rows, indices, outputs, task, train_mean):
@@ -337,9 +353,12 @@ def main():
     mode.add_argument("--smoke", action="store_true")
     mode.add_argument("--prepare-only", action="store_true")
     mode.add_argument("--evaluate-test", action="store_true")
+    mode.add_argument("--evaluate-base", action="store_true", help="Evaluate the untuned model on validation")
     mode.add_argument("--resume", action="store_true")
     args = parser.parse_args()
-    args.runs = args.runs or (RUNS.with_name("phase3-smoke") if args.smoke else RUNS)
+    if args.runs is None:
+        suffix = "-smoke" if args.smoke else "-base" if args.evaluate_base else ""
+        args.runs = RUNS.with_name(RUNS.name + suffix)
     config = json.loads(args.config.read_text())
     search_enabled = "learning_rates" in config or "search_followups" in config
     if not args.prepare_only and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
@@ -358,6 +377,9 @@ def main():
     train_examples = {}
     profile = {}
     for task, (prompts, stats) in prepared.items():
+        profile[task] = {"prompts": stats}
+        if args.evaluate_base:
+            continue
         ids = train_ids[task]
         if args.smoke:
             longest = max(ids, key=lambda i: len(prompts[i][1]))
@@ -365,10 +387,9 @@ def main():
             ids = [longest] + random.Random(selection_seed).sample([i for i in ids if i != longest], 32)
         dataset, lengths = make_dataset(rows, ids, prompts, task, tokenizer, config)
         train_examples[task] = dataset
-        profile[task] = {
-            "prompts": stats,
-            "supervised_length": {"rows": len(lengths), "median": float(np.median(lengths)),
-                                  "p95": float(np.percentile(lengths, 95)), "max": max(lengths)},
+        profile[task]["supervised_length"] = {
+            "rows": len(lengths), "median": float(np.median(lengths)),
+            "p95": float(np.percentile(lengths, 95)), "max": max(lengths),
         }
     print(json.dumps(profile, ensure_ascii=False), flush=True)
     if args.prepare_only:
@@ -392,8 +413,11 @@ def main():
                                                       "peft", "bitsandbytes", "datasets", "tokenizers")},
         "smoke": args.smoke,
     }
+    if args.evaluate_base:
+        metadata["model_variant"] = "untuned_base"
     experiment = args.runs / "experiment.json"
-    if args.resume or args.evaluate_test:
+    resuming_base = args.evaluate_base and experiment.is_file()
+    if args.resume or args.evaluate_test or resuming_base:
         saved = json.loads(experiment.read_text())
         provenance_keys = ("config", "dataset_sha256", "manifest_sha256", "class_order", "prompt",
                            "base_preprocessing_sha256", "versions", "smoke")
@@ -401,6 +425,8 @@ def main():
             raise ValueError("Saved run provenance differs from the requested run")
         if saved["hardware"]["precision"] != precision:
             raise ValueError("Saved run precision differs from this GPU's selected precision")
+        if resuming_base and saved.get("model_variant") != metadata["model_variant"]:
+            raise ValueError("Choose an output directory for an untuned base run")
     else:
         args.runs.mkdir(parents=True, exist_ok=False)
         write_json(experiment, metadata)
@@ -422,16 +448,38 @@ def main():
     result_by_task = {task: [] for task in TASKS}
     searches, selected_fits = {}, {}
     started = perf_counter()
-    for task in TASKS:
+    if args.evaluate_base:
+        torch.cuda.reset_peak_memory_stats()
+        base_model = load_model(model_dir, dtype, config, base_only=True)
+    for task in (reversed(TASKS) if args.evaluate_base else TASKS):
         prompts = prepared[task][0]
-        validation_prompts = Dataset.from_dict({"input_ids": [prompts[i][1] for i in ids]})
+        task_dir = args.runs / task
 
         def evaluate_generated(model):
-            outputs, seconds, token_count = generate(model, tokenizer, task, prompts, ids, config, dtype)
+            outputs, seconds, token_count = generate(model, tokenizer, task, prompts, ids, config, dtype,
+                                                      checkpoint=(task_dir / "generation.json"
+                                                                  if args.evaluate_base else None))
             metrics, records = assess(rows, ids, outputs, task, train_mean)
             metrics.update(generation_seconds=seconds, generation_tokens=token_count,
                            inference_batch=config["eval_batch"])
             return metrics, records
+
+        if args.evaluate_base:
+            metrics_path = task_dir / "validation_metrics.json"
+            predictions_path = task_dir / "validation_predictions.jsonl"
+            if metrics_path.is_file() and predictions_path.is_file():
+                print(f"Reusing completed base {task} evaluation", flush=True)
+                result_by_task[task].append((None, json.loads(metrics_path.read_text())))
+                continue
+            before = perf_counter()
+            metrics, records = evaluate_generated(base_model)
+            result_by_task[task].append((None, metrics))
+            write_jsonl(predictions_path, records)
+            write_json(metrics_path, metrics)
+            print(f"BASE {task} validity={metrics['validity']:.4f} "
+                  f"macro_f1={metrics['label_metrics']['macro_f1']:.4f} "
+                  f"seconds={perf_counter() - before:.1f}", flush=True)
+            continue
 
         if args.evaluate_test:
             runs = selected_for_test.get(task, [
@@ -449,6 +497,7 @@ def main():
                 torch.cuda.empty_cache()
             continue
 
+        validation_prompts = Dataset.from_dict({"input_ids": [prompts[i][1] for i in ids]})
         selection_seed = config.get("selection_seed", config["seeds"][0])
 
         def fit_trial(name, seed, settings):
@@ -488,7 +537,14 @@ def main():
         "runs": {task: [{"seed": seed, **result} for seed, result in runs]
                  for task, runs in result_by_task.items()},
     }
-    if not args.evaluate_test:
+    if args.evaluate_base:
+        summary.update(model_variant="untuned_base",
+                       dataset_sha256=metadata["dataset_sha256"],
+                       manifest_sha256=metadata["manifest_sha256"],
+                       hardware=metadata["hardware"],
+                       peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
+                       peak_reserved_mib=torch.cuda.max_memory_reserved() / 2**20)
+    elif not args.evaluate_test:
         summary.update(search=searches, selected_fits=selected_fits)
     write_json(args.runs / ("test_summary.json" if args.evaluate_test else "summary.json"), summary)
     print(json.dumps({"status": "complete", "wall_seconds": summary["wall_seconds"],

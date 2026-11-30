@@ -1,0 +1,27 @@
+{
+  "models": {
+    "0.6b": {
+      "frozen_config": "configs/qwen3-embedding-instructed.json",
+      "frozen_report": "reports/qwen3-embedding-instructed-validation.json",
+      "microbatch": 8,
+      "eval_batch": 8
+    },
+    "4b": {
+      "frozen_config": "configs/qwen3-embedding-4b-instructed.json",
+      "frozen_report": "reports/qwen3-embedding-4b-instructed-validation.json",
+      "microbatch": 4,
+      "eval_batch": 4
+    }
+  },
+  "encoder_lrs": [0.0001, 0.0003],
+  "ranks": [8, 16],
+  "scales": [1, 2],
+  "adapter_dropout": 0.05,
+  "adapter_targets": ["q_proj", "v_proj"],
+  "warmup_fraction": 0.01,
+  "gradient_clip": 1.0,
+  "epochs": 100,
+  "patience": 10,
+  "selection_seed": 42,
+  "seeds": [42, 43, 44]
+}

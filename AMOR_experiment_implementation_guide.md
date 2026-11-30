@@ -189,6 +189,85 @@ For scores, append sigmoid; for labels, use logits. Start with AdamW, learning r
 
 Save cached embeddings, record mapping, preprocessing, trained head, and encoder revision. The saved predictor must include enough information to reproduce prefixing, pooling, normalization, and head inference.
 
+### Frozen Qwen3 embeddings with and without instructions
+
+The [Qwen3-Embedding-0.6B model card](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) recommends English instructions for multilingual inputs. The raw variant embeds the original Spanish comment. The instructed variant uses a single English instruction for both tasks, in the documented `Instruct: …\nQuery:…` format. The exact wording is stored in `configs/qwen3-embedding-instructed.json`. Both variants use left padding, last-token pooling, and L2 normalization. They train separate 128-unit MLP heads using the Phase 1 objectives, seeds, and early-stopping settings.
+
+Run these commands for each variant, starting with `raw` and then using `instructed`.
+
+```bash
+variant=raw
+config="configs/qwen3-embedding-$variant.json"
+embeddings="cache/embeddings/qwen3-embedding-$variant"
+output="runs/qwen3-embedding-$variant"
+.venv/bin/python -m src.extract_embeddings --config "$config" --cache "$embeddings" --device cuda
+.venv/bin/python -m src.train_heads --config "$config" --cache "$embeddings" --runs "$output"
+.venv/bin/python -m src.evaluate --config "$config" --cache "$embeddings" --runs "$output" \
+  --report "reports/qwen3-embedding-$variant-validation.json"
+```
+
+#### Qwen3 Embedding 4B and 8B
+
+The `configs/qwen3-embedding-{4b,8b}-{raw,instructed}.json` configurations reuse the 0.6B instructions, split, and MLP settings. The larger models output 2,560 and 4,096 dimensions, respectively. Both use their original frozen BF16 weights. Embeddings are pooled, normalized, and saved in FP32.
+
+Benchmark each downloaded checkpoint with `--device cpu` and `--device hybrid` at the configured extraction batch size. Hybrid mode uses Accelerate from the Phase 3 environment to run contiguous blocks on CUDA and the remaining blocks on the CPU. Weights stay on the device that executes them. Use the faster verified backend for the extraction commands above.
+
+```bash
+size=4b
+.venv-phase3/bin/python -m src.benchmark_qwen_embeddings \
+  --config "configs/qwen3-embedding-$size-instructed.json" \
+  --model-dir "cache/models/qwen3-embedding-$size" \
+  --device hybrid --output "runs/qwen3-embedding-$size-run/hybrid-benchmark.json"
+```
+
+### Supervised LoRA on instructed Qwen3 embeddings
+
+Train separate adapters and 128-unit MLP heads for score regression and gold-label classification for Qwen3-Embedding-0.6B and 4B. Keep the original base weights frozen in BF16 on a single CUDA GPU and use gradient checkpointing. Reuse the instructed frozen configurations for the checkpoint revision, prompt, left padding, sequence limit, normalized last-token pooling and MLP architecture. Regression trains on all training rows using sigmoid scores and MSE. Classification trains on resolved training labels using cross-entropy.
+
+For each model and task, run the full cross-product of adapter learning rate (1e-4 or 3e-4), rank (8 or 16), and standard LoRA scale (1× or 2×) with seed 42. Set alpha to rank times scale. Adapt the query and value projections with dropout 0.05. Use AdamW, a head learning rate of 1e-3, effective batch size 32, and a linear schedule with warmup over the first 1% of the planned updates. Cap each fit at 100 epochs with validation patience 10. Select each winner by validation macro-MSE for scores or direct classification macro-F1 and repeat it with seeds 43 and 44. The full grid contains 32 search fits and eight repetitions.
+
+Run the 4B smoke check first on the 16 GB machine. It uses the largest adapter configuration and includes the longest training comment for each task. It checks updates and checkpoint restoration and reports peak reserved VRAM and an estimate of the time for one full epoch per task.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export HF_HOME="$PWD/cache/huggingface"
+.venv-phase3/bin/python -u -m src.train_qwen_embedding_lora --model 4b --smoke
+```
+
+Run the grids sequentially on the GPU after the smoke check passes.
+
+```bash
+mkdir -p runs
+set -o pipefail
+.venv-phase3/bin/python -u -m src.train_qwen_embedding_lora --model 0.6b 2>&1 | tee -a runs/qwen3-lora-0.6b.log &&
+.venv-phase3/bin/python -u -m src.train_qwen_embedding_lora --model 4b 2>&1 | tee -a runs/qwen3-lora-4b.log
+```
+
+The default model directories are `cache/models/qwen3-embedding-0.6b` and `cache/models/qwen3-embedding-4b`. If absent, the trainer fetches the pinned checkpoint into the Hugging Face cache. Use `--model-dir` for an existing copy elsewhere. If the smoke check runs out of memory, retry with smaller `--microbatch` and `--eval-batch` values and a fresh `--runs` directory. Gradient accumulation keeps the effective training batch at 32. The default microbatches are 8 for 0.6B and 4 for 4B.
+
+Each model writes a separate directory under `runs/qwen3-embedding-lora`. Add `--resume` and keep the original configuration and output path to reuse finished fits and restart the active fit from its last completed epoch. Each fit saves its best adapter and head in `model.safetensors` and its latest training state in `epoch.pt`. The model summary reports macro-MSE, direct label metrics, and gold-label metrics from the highest score. It includes the matching instructed frozen validation report when available locally.
+
+### E5 encoder adaptation
+
+Compare the published frozen E5 runs with supervised LoRA and full fine-tuning. All variants use the same initial checkpoint, `query: ` prefix, masked mean pooling, L2 normalization, split, targets, and MLP architecture. The adapted runs use a six-epoch cap and validation patience of two. Their newly initialized heads use AdamW at `1e-3`.
+
+For each task, try two adaptation learning rates with seed 42. LoRA applies rank-8 adapters to each attention block's query and value projections, using alpha 16 and dropout 0.05. Full fine-tuning updates all encoder parameters. Select the score runs by validation MSE and the label runs by validation macro-F1. Repeat each winner with seeds 43 and 44.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 HF_HOME="$PWD/cache/huggingface" \
+  .venv-phase3/bin/python -u -m src.train_e5
+```
+
+The command saves results in `runs/e5-adaptation`. Add `--resume` to reuse completed fits and restart an interrupted fit. Use `--smoke` to run four short GPU checks in a separate directory. Use `--matched-frozen` for a second frozen baseline trained under the same six-epoch schedule as the adapted runs. The historical Phase 1 frozen result had a longer training budget.
+
+The longer follow-up reuses each task's winning adaptation settings and number of warmup updates. It starts from the same pretrained E5 checkpoint and trains new heads with a 100-epoch cap and 10-epoch validation patience. Its linear learning-rate decay spans the longer schedule.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 HF_HOME="$PWD/cache/huggingface" \
+  .venv-phase3/bin/python -u -m src.train_e5 \
+  --config configs/e5-adaptation-long.json --runs runs/e5-adaptation-long
+```
+
 ## 6. Phase 2 — fine-tuned EuroBERT, 8 GB GPU
 
 ### Model and technique
@@ -220,6 +299,15 @@ Primary technique: full fine-tuning of the encoder and head. Mixed precision, gr
 Average the loss correctly across accumulation steps, handle the final incomplete batch, and advance the learning-rate scheduler on optimizer updates. Compute score MSE in float32 for numerical stability.
 
 Select score checkpoints by validation macro-MSE and label checkpoints by validation macro-F1. For each task at seed 42, start with encoder learning rates `1e-5`, `2e-5`, and `3e-5`. At the best encoder rate, run two separate fits. One increases weight decay from `0.01` to `0.1` and the other increases MLP dropout from `0.1` to `0.2`. Pick the best of all five and repeat it with seeds 43 and 44. This gives seven fits per task and fourteen in total. Verify that a full optimizer step fits in GPU memory.
+
+### Frozen EuroBERT comparison
+
+After the full fine-tuning run finishes, train the heads on cached masked-mean representations from the unchanged pretrained EuroBERT encoder. This uses the selected full fine-tuning head settings, split, schedule, and seeds. It saves the head weights and validation predictions to `runs/phase2-frozen`. Use `--reference-runs` if the completed full fine-tuning run was saved outside `runs/phase2`.
+
+```bash
+HF_HOME="$PWD/cache/huggingface" CUDA_VISIBLE_DEVICES=0 \
+  .venv/bin/python -u -m src.train_encoder --freeze-encoder
+```
 
 ### Memory fallback sequence
 
@@ -311,6 +399,13 @@ CUDA_VISIBLE_DEVICES=0 HF_HOME="$PWD/cache/huggingface" \
 For each task at seed 42, the full command first tries learning rates `5e-5`, `1e-4`, and `2e-4` at rank 16. At the best rate, it tests two alternatives separately. One uses rank 8 and alpha 16 to preserve the alpha-to-rank ratio. The other raises LoRA dropout from `0.05` to `0.1` at the original rank and alpha. The best of all five candidates is repeated with seeds 43 and 44, for fourteen fits across the two tasks and six selected adapters.
 
 Validation runs at each epoch. Score checkpoint selection uses macro-MSE on all validation rows with the training-mean fallback for invalid numerical outputs. The label task uses macro-F1. Both report first-pass validity and the score-derived versus direct label comparison. Add `--resume` to the full command to skip completed fits and continue the interrupted fit from its most recent saved epoch. The separate `--evaluate-test` command reads the selected adapters after validation is complete and should be used at the shared final test stage.
+
+Run the untuned Qwen baseline with the same pinned checkpoint, 4-bit settings, prompts, greedy decoding, and validation split. The command writes metrics and predictions to `runs/phase3-base`. After an interruption, rerun it to reuse completed results and continue from the last saved generation batch.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 HF_HOME="$PWD/cache/huggingface" \
+  .venv-phase3/bin/python -u -m src.train_sft --evaluate-base
+```
 
 ## 8. Evaluation and comparison protocol
 

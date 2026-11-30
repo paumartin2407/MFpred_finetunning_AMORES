@@ -1,4 +1,4 @@
-"""Fine-tune EuroBERT for Phase 2 and evaluate its two predictions of gold labels."""
+"""Train and evaluate EuroBERT with a fine-tuned or frozen encoder."""
 import argparse
 from hashlib import sha256
 from importlib.metadata import version
@@ -26,6 +26,7 @@ from src.train_heads import mlp_head
 CONFIG = Path("configs/phase2.json")
 MODEL_DIR = Path("cache/models/eurobert-210m")
 RUNS = Path("runs/phase2")
+FROZEN_RUNS = Path("runs/phase2-frozen")
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json")
 MODEL_FILES = (*TOKENIZER_FILES, "config.json", "configuration_eurobert.py",
                "modeling_eurobert.py", "model.safetensors")
@@ -42,21 +43,30 @@ class Predictor(nn.Module):
         self.head = mlp_head(self.encoder.config.hidden_size, config["mlp"])
         self.task = task
 
-    def forward(self, batch):
+    def pool(self, batch):
         mask = batch["attention_mask"]
         hidden = self.encoder(**batch).last_hidden_state.float()
         pooled = hidden.masked_fill(~mask[..., None].bool(), 0).sum(dim=1)
-        return self.head(pooled / mask.sum(dim=1, keepdim=True)).float()
+        return pooled / mask.sum(dim=1, keepdim=True)
+
+    def forward(self, batch):
+        pooled = batch if torch.is_tensor(batch) else self.pool(batch)
+        return self.head(pooled).float()
 
     def prediction(self, batch):
         logits = self(batch)
         return logits.sigmoid() if self.task == "score" else logits.softmax(dim=-1)
 
+    def save_checkpoint(self, destination):
+        save_weights(self, destination)
 
-def tokenize(rows, config, model_dir, splits):
+
+def tokenize(rows, config, model_dir, splits, prefix="", *, padding_side=None):
     tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
     tokenizer.truncation_side = "right"
-    texts = [r["text"] for r in rows]
+    if padding_side is not None:
+        tokenizer.padding_side = padding_side
+    texts = [prefix + r["text"] for r in rows]
     lengths = np.asarray(tokenizer(texts, truncation=False, return_length=True, verbose=False)["length"])
     encoded = tokenizer(texts, truncation=True, max_length=config["max_length"])
     features = [dict(input_ids=ids, attention_mask=mask)
@@ -79,16 +89,23 @@ def batches(indices, size):
 
 
 def model_input(data, indices):
+    if getattr(data, "pooled", None) is not None:
+        return data.pooled[indices]
     return data.tokenizer.pad([data.features[i] for i in indices], padding=True,
                               return_tensors="pt").to(data.device)
 
 
-def load_experiment(args, config):
+def load_experiment(args, config, *, model_files=MODEL_FILES, preprocessing=None,
+                    padding_side=None):
     rows = read_data(args.data)
     assignments = read_manifest(rows, args.manifest)
     splits = {name: [i for i, row in enumerate(assignments) if row["split"] == name]
               for name in ("train", "validation", "test")}
-    tokenizer, features, lengths, raw_lengths = tokenize(rows, config, args.model_dir, splits)
+    preprocessing = preprocessing or {"revision": 1, "text_prefix": "", "padding": "dynamic",
+                                      "truncation": "right", "pooling": "masked_mean_fp32", "special_tokens": True}
+    tokenizer, features, lengths, raw_lengths = tokenize(rows, config, args.model_dir, splits,
+                                                         preprocessing["text_prefix"],
+                                                         padding_side=padding_side)
     targets = np.asarray([row[PRIMARY] for row in rows], dtype=np.float64)
     labels = [LABELS.index(row["gold_label"]) if row["gold_label"] is not None else -1
               for row in rows]
@@ -107,9 +124,8 @@ def load_experiment(args, config):
         "config": config, "dataset_sha256": DATASET_SHA,
         "manifest_sha256": sha256(args.manifest.read_bytes()).hexdigest(),
         "class_order": LABELS, "lengths_with_special_tokens": lengths,
-        "model_files": {name: file_sha256(args.model_dir / name) for name in MODEL_FILES},
-        "preprocessing": {"revision": 1, "text_prefix": "", "padding": "dynamic",
-                          "truncation": "right", "pooling": "masked_mean_fp32", "special_tokens": True},
+        "model_files": {name: file_sha256(args.model_dir / name) for name in model_files},
+        "preprocessing": preprocessing,
         "hardware": {"gpu": props.name, "total_mib": props.total_memory / 2**20,
                      "precision": precision, "cuda": torch.version.cuda},
         "versions": {name: version(name) for name in ("torch", "transformers", "numpy", "tokenizers",
@@ -123,8 +139,10 @@ def optimizer_for(model, config, encoder_lr):
     for module, lr in ((model.encoder, encoder_lr), (model.head, config["head_lr"])):
         for decay in (True, False):
             # All EuroBERT and head normalization weights and biases are one-dimensional.
-            groups.append({"params": [p for p in module.parameters() if (p.ndim > 1) == decay],
-                           "lr": lr, "weight_decay": config["weight_decay"] if decay else 0.0})
+            params = [p for p in module.parameters() if p.requires_grad and (p.ndim > 1) == decay]
+            if params:
+                groups.append({"params": params, "lr": lr,
+                               "weight_decay": config["weight_decay"] if decay else 0.0})
     return torch.optim.AdamW(groups, fused=True)
 
 
@@ -166,7 +184,7 @@ def predict(model, data, indices, batch_size):
     output = np.concatenate(values)
     if (output.shape != (len(indices), len(LABELS)) or not np.isfinite(output).all()
             or np.any((output < 0) | (output > 1))):
-        raise ValueError("Invalid numerical predictions from EuroBERT")
+        raise ValueError("Invalid numerical encoder predictions")
     return output, perf_counter() - started
 
 
@@ -188,25 +206,44 @@ def memory():
             "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20}
 
 
-def save_weights(model, destination):
+def save_weights(model, destination, *, trainable_only=False):
     staged = destination.with_suffix(".tmp")
-    state = {key: value.detach().cpu().contiguous() for key, value in model.state_dict().items()}
+    tensors = model.state_dict().items()
+    if trainable_only:
+        tensors = ((key, value) for key, value in model.named_parameters() if value.requires_grad)
+    state = {key: value.detach().cpu().contiguous() for key, value in tensors}
     save_file(state, staged)
     staged.replace(destination)
 
 
-def fit(task, encoder_lr, seed, data, config, directory, smoke=False):
+def trainable_state(model):
+    return {name: p.detach().to("cpu", copy=True)
+            for name, p in model.named_parameters() if p.requires_grad}
+
+
+def load_trainable_state(model, state):
+    expected = {name for name, p in model.named_parameters() if p.requires_grad}
+    if state.keys() != expected:
+        raise ValueError("Checkpoint does not match the trainable parameters")
+    model.load_state_dict(state, strict=False)
+
+
+def fit(task, encoder_lr, seed, data, config, directory, smoke=False, *, frozen=False,
+        predictor=Predictor, resume_epochs=False):
     started = perf_counter()
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    model = Predictor(data.model_dir, config, task, training=True).to(data.device)
-    if hasattr(model.encoder, "lm_head") or not all(p.requires_grad for p in model.parameters()):
+    model = predictor(data.model_dir, config, task, training=not frozen)
+    if frozen:
+        model.encoder.requires_grad_(False)
+    (model.head if frozen else model).to(data.device)
+    if hasattr(model.encoder, "lm_head") or not all(p.requires_grad for p in model.head.parameters()):
         raise RuntimeError("Unexpected encoder trainability or vocabulary head")
-    if not model.encoder.is_gradient_checkpointing:
-        raise RuntimeError("Gradient checkpointing was not enabled")
+    if model.encoder.is_gradient_checkpointing == frozen:
+        raise RuntimeError("Unexpected gradient checkpointing state")
     train_ids = [i for i in data.splits["train"] if task == "score" or data.gold[i] >= 0]
     val_ids = data.splits["validation"]
     actual_train_count, actual_val_count = len(train_ids), len(val_ids)
@@ -219,7 +256,8 @@ def fit(task, encoder_lr, seed, data, config, directory, smoke=False):
         val_ids += sampler.sample([i for i in data.splits["validation"] if data.gold[i] < 0], 8)
     epochs = 1 if smoke else config["epochs"]
     planned_updates = epochs * math.ceil(len(train_ids) / config["effective_batch"])
-    warmup = math.ceil(planned_updates * config["warmup_fraction"])
+    warmup = min(planned_updates, config.get("warmup_updates",
+                                             math.ceil(planned_updates * config["warmup_fraction"])))
     optimizer = optimizer_for(model, config, encoder_lr)
     scheduler = get_linear_schedule_with_warmup(optimizer, warmup, planned_updates)
     scaler = torch.amp.GradScaler("cuda", enabled=data.precision == "fp16")
@@ -227,16 +265,43 @@ def fit(task, encoder_lr, seed, data, config, directory, smoke=False):
           flush=True)
     best_quality, best_epoch, updates = math.inf, 0, 0
     curve, timings = [], []
-    checkpoint = directory / "model.safetensors"
-    directory.mkdir(parents=True)
+    checkpoint = directory / ("head.safetensors" if frozen else "model.safetensors")
+    directory.mkdir(parents=True, exist_ok=resume_epochs)
+    latest = directory / "epoch.pt"
+    best_state = None
+    if resume_epochs and latest.is_file():
+        state = torch.load(latest, weights_only=True, map_location="cpu")
+        load_trainable_state(model, state["weights"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        scaler.load_state_dict(state["scaler"])
+        curve, updates = state["curve"], state["updates"]
+        best_quality, best_epoch = state["best_quality"], state["best_epoch"]
+        best_metrics, best_state = state["best_metrics"], state["best_weights"]
+        best_values = state["best_values"]
+        train_ids = state["train_ids"]
+        sampler.setstate(state["sampler"])
+        torch.set_rng_state(state["cpu_rng"])
+        torch.cuda.set_rng_state(state["cuda_rng"], data.device)
+        del state
+        print(f"RESUME {task} seed={seed} after epoch {len(curve)}", flush=True)
     if smoke:
-        tracked = (model.encoder.layers[0].self_attn.q_proj.weight, model.head[-1].weight)
+        encoder_weights = [(name, p) for name, p in model.encoder.named_parameters()
+                           if p.requires_grad and p.ndim == 2 and p.numel() < 2_000_000]
+        # LoRA B starts at zero, so a change confirms a gradient update rather than just weight decay.
+        encoder_weight = next((p for name, p in encoder_weights if ".lora_B." in name),
+                              encoder_weights[0][1])
+        tracked = (encoder_weight, model.head[-1].weight)
         initial = [weight.detach().clone() for weight in tracked]
-    for epoch in range(1, epochs + 1):
+    for epoch in range(len(curve) + 1, epochs + 1):
+        if curve and curve[-1]["epoch"] - best_epoch >= config["patience"]:
+            break
         start_epoch = perf_counter()
         if not smoke:
             sampler.shuffle(train_ids)
         model.train()
+        if frozen:
+            model.encoder.eval()
         total_loss = torch.zeros((), device=data.device)
         for group in batches(train_ids, config["effective_batch"]):
             began = perf_counter()
@@ -269,23 +334,53 @@ def fit(task, encoder_lr, seed, data, config, directory, smoke=False):
                 **metrics, "best_epoch": epoch, "selection_metric": criterion,
                 "eval_batch": config["eval_batch"], "prediction_seconds": prediction_time,
             }
-            if not smoke:
-                save_weights(model, checkpoint)
+            if resume_epochs:
+                best_state = trainable_state(model)
+                best_values = torch.from_numpy(values.copy())
+            elif not smoke:
+                if frozen:
+                    save_weights(model.head, checkpoint)
+                else:
+                    model.save_checkpoint(checkpoint)
                 write_json(directory / "validation_metrics.json", best_metrics)
                 write_jsonl(directory / "validation_predictions.jsonl",
                             prediction_rows(data.rows, val_ids, task, values, labels, ties))
+        if resume_epochs:
+            # Commit one self-contained epoch before updating the human-readable curve.
+            staged = latest.with_suffix(".tmp")
+            torch.save({
+                "weights": trainable_state(model), "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
+                "curve": curve, "updates": updates, "best_quality": best_quality,
+                "best_epoch": best_epoch, "best_metrics": best_metrics,
+                "best_weights": best_state, "best_values": best_values,
+                "train_ids": train_ids, "sampler": sampler.getstate(),
+                "cpu_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state(data.device),
+            }, staged)
+            staged.replace(latest)
         write_json(directory / "curve.json", curve)
         if epoch - best_epoch >= config["patience"]:
             break
+    if resume_epochs:
+        load_trainable_state(model, best_state)
+        save_weights(model, checkpoint, trainable_only=True)
+        values = best_values.numpy()
+        _, labels, ties = evaluate_predictions(task, data, val_ids, values)
+        write_json(directory / "validation_metrics.json", best_metrics)
+        write_jsonl(directory / "validation_predictions.jsonl",
+                    prediction_rows(data.rows, val_ids, task, values, labels, ties))
+        write_json(directory / "curve.json", curve)
     result = {
         "task": task, "directory": directory.name, "seed": seed, "encoder_lr": encoder_lr,
         "hyperparameters": {"encoder_lr": encoder_lr, "head_lr": config["head_lr"],
                             "weight_decay": config["weight_decay"], "mlp": config["mlp"]},
         "criterion": "macro_mse" if task == "score" else "macro_f1",
+        "encoder_frozen": frozen,
         "best": best_metrics, "epochs": len(curve), "optimizer_updates": updates,
         "planned_updates": planned_updates, "warmup_updates": warmup,
         "encoder_parameters": sum(p.numel() for p in model.encoder.parameters()),
         "head_parameters": sum(p.numel() for p in model.head.parameters()),
+        "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
         "train_rows": len(train_ids), "wall_seconds": perf_counter() - started,
         "optimizer": "fused_torch_AdamW", **memory(),
     }
@@ -299,7 +394,17 @@ def fit(task, encoder_lr, seed, data, config, directory, smoke=False):
             seconds * math.ceil(actual_train_count / config["effective_batch"])
             + prediction_time * actual_val_count / len(val_ids)
         )
-    write_json(directory / "result.json", result)
+        if resume_epochs:
+            load_trainable_state(model, load_file(checkpoint))
+            restored, _ = predict(model, data, val_ids, config["eval_batch"])
+            np.testing.assert_array_equal(restored, values)
+    result_path = directory / "result.json"
+    if resume_epochs:
+        staged = result_path.with_suffix(".tmp")
+        write_json(staged, result)
+        staged.replace(result_path)
+    else:
+        write_json(result_path, result)
     return result
 
 
@@ -374,13 +479,76 @@ def train(args, data, config, metadata):
         raise
 
 
-def test_selected(args, data, config, metadata):
-    saved = json.loads((args.runs / "experiment.json").read_text())
+def verify_provenance(saved, metadata):
     for key in ("config", "dataset_sha256", "manifest_sha256", "class_order", "model_files", "preprocessing"):
         if saved[key] != json.loads(json.dumps(metadata[key])):
             raise ValueError(f"Evaluation provenance mismatch for {key}")
     if metadata["hardware"]["precision"] != saved["hardware"]["precision"]:
-        raise ValueError("Test extraction precision differs from validation precision")
+        raise ValueError("Extraction precision differs from the reference experiment")
+
+
+@torch.no_grad()
+def frozen_features(data, config, *, predictor=Predictor):
+    started = perf_counter()
+    torch.cuda.reset_peak_memory_stats()
+    model = predictor(data.model_dir, config, "score", training=False)
+    model.encoder.requires_grad_(False).eval().to(data.device)
+    embeddings = torch.full((len(data.rows), model.encoder.config.hidden_size), float("nan"),
+                            dtype=torch.float32, device=data.device)
+    for split, size in (("train", config["microbatch"]), ("validation", config["eval_batch"])):
+        for ids in batches(data.splits[split], size):
+            batch = model_input(data, ids)
+            with torch.autocast("cuda", dtype=data.dtype):
+                embeddings[ids] = model.pool(batch)
+        if not torch.isfinite(embeddings[data.splits[split]]).all().item():
+            raise ValueError(f"Nonfinite frozen representations for {split}")
+    return embeddings, {"seconds": perf_counter() - started, **memory()}
+
+
+def train_frozen(args, data, config, metadata):
+    reference = json.loads((args.reference_runs / "experiment.json").read_text())
+    verify_provenance(reference, metadata)
+    state = json.loads((args.reference_runs / "progress.json").read_text())
+    if state["status"] != "complete" or reference.get("encoder_frozen"):
+        raise ValueError("Use a completed full fine-tuning experiment as the reference")
+    for task in ("score", "label"):
+        if [run["seed"] for run in state["tasks"][task]["selected"]] != config["seeds"]:
+            raise ValueError(f"The selected {task} fits do not match the configured seeds")
+    args.runs.mkdir(parents=True, exist_ok=False)
+    write_json(args.runs / "experiment.json", {**metadata, "encoder_frozen": True,
+                                               "reference_runs": str(args.reference_runs)})
+    data.tokenizer.save_pretrained(args.runs / "tokenizer")
+    started = perf_counter()
+    data.pooled, extraction = frozen_features(data, config)
+    print(f"Cached frozen EuroBERT representations in {extraction['seconds']:.2f}s", flush=True)
+    tasks = {}
+    for task in ("score", "label"):
+        selected = []
+        tasks[task] = {"selected": selected}
+        for run in state["tasks"][task]["selected"]:
+            seed = run["seed"]
+            settings = {**config, **run["hyperparameters"]}
+            result = fit(task, settings["encoder_lr"], seed, data, settings,
+                         args.runs / f"p2-frozen-{task}-{seed}", frozen=True)
+            selected.append({**result, "reference_directory": run["directory"]})
+    val_ids = data.splits["validation"]
+    resolved = int(np.count_nonzero(data.gold[val_ids] >= 0))
+    write_json(args.runs / "progress.json", {
+        "status": "complete", "tasks": tasks, "wall_seconds": perf_counter() - started,
+        "embedding_extraction": extraction,
+        "validation_gold_label_comparison": {
+            "resolved_rows": resolved, "tied_rows": len(val_ids) - resolved,
+            **evaluation_summary({task: [{"seed": run["seed"], **run["best"]}
+                                         for run in entry["selected"]]
+                                  for task, entry in tasks.items()}),
+        },
+    })
+    print(f"COMPLETE frozen EuroBERT in {perf_counter() - started:.1f}s", flush=True)
+
+
+def test_selected(args, data, config, metadata):
+    saved = json.loads((args.runs / "experiment.json").read_text())
+    verify_provenance(saved, metadata)
     state = json.loads((args.runs / "progress.json").read_text())
     if state["status"] != "complete":
         raise ValueError("Finish validation selection before evaluating on the locked test set")
@@ -392,7 +560,10 @@ def test_selected(args, data, config, metadata):
             directory = args.runs / run["directory"]
             settings = {**config, **run.get("hyperparameters", {})}
             model = Predictor(data.model_dir, settings, task, training=False)
-            model.load_state_dict(load_file(directory / "model.safetensors"))
+            if saved.get("encoder_frozen"):
+                model.head.load_state_dict(load_file(directory / "head.safetensors"))
+            else:
+                model.load_state_dict(load_file(directory / "model.safetensors"))
             model.to(data.device)
             values, seconds = predict(model, data, indices, config["eval_batch"])
             del model
@@ -415,11 +586,14 @@ def main():
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
     parser.add_argument("--model-dir", type=Path, default=MODEL_DIR)
     parser.add_argument("--runs", type=Path)
+    parser.add_argument("--reference-runs", type=Path, default=RUNS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--smoke", action="store_true")
+    mode.add_argument("--freeze-encoder", action="store_true")
     mode.add_argument("--evaluate-test", action="store_true")
     args = parser.parse_args()
-    args.runs = args.runs or (RUNS.with_name("phase2-smoke") if args.smoke else RUNS)
+    if args.runs is None:
+        args.runs = FROZEN_RUNS if args.freeze_encoder else (RUNS.with_name("phase2-smoke") if args.smoke else RUNS)
     config = json.loads(args.config.read_text())
     if not torch.cuda.is_available():
         raise RuntimeError("Phase 2 requires a CUDA GPU")
@@ -428,6 +602,8 @@ def main():
     data, metadata = load_experiment(args, config)
     if args.evaluate_test:
         test_selected(args, data, config, metadata)
+    elif args.freeze_encoder:
+        train_frozen(args, data, config, metadata)
     else:
         train(args, data, config, metadata)
 
